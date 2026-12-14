@@ -168,6 +168,25 @@
  *     a game_init()/init_posts() para pintarla.
  *
  * ---------------------------------------------------------------------
+ * 9ª pasada: perspectiva y conducción realistas (sustituye a lo dicho
+ * arriba sobre carretera, curvas y volante)
+ * ---------------------------------------------------------------------
+ *   - Proyección por profundidad z (z=1 junto al capó): los postes se
+ *     juntan en el horizonte y se aceleran al acercarse.
+ *   - El coche tiene posición lateral (car_x). Al girar, lo que se mueve
+ *     a los lados es la carretera cercana, mucho más que el horizonte.
+ *   - Las curvas se ven venir desde lejos y empujan hacia fuera: hay que
+ *     girar y mantener. Cuanto más rápido, más empujan.
+ *   - El volante sigue la POSICIÓN del stick y vuelve solo al centro.
+ *
+ * ---------------------------------------------------------------------
+ * 10ª pasada: tráfico al estilo Out Run
+ * ---------------------------------------------------------------------
+ *   - Coches más lentos que tú, en tres carriles; chocar cuenta como salirse.
+ *     Adelantar da puntos. A partir del stage 2 algunos cambian de carril
+ *     (con el intermitente puesto) mientras aún están lejos.
+ *
+ * ---------------------------------------------------------------------
  * PORT A ESP32
  * ---------------------------------------------------------------------
  * Nada de Pico SDK (pico/stdlib.h, sleep_ms): esp_timer.h + FreeRTOS.
@@ -264,13 +283,38 @@ static const int16_t SIN32[32] = {
 #define BASE_Y      ((PLAY_Y + PLAY_H) - DASH_H)   // 211 -- borde del salpicadero
 #define ROAD_RANGE  (BASE_Y - HORIZ_Y)               // 154 -- carretera visible
 
-#define ROAD_HW_FAR   SCALEPX(10)    // 4  -- semiancho de carretera en el horizonte
-#define ROAD_HW_NEAR  80             // semiancho de carretera abajo del todo -- ver
-                                      // nota de ajuste de dificultad en la cabecera
-                                      // (antes SCALEPX(300)=125, daba un margen enorme
-                                      // antes de poder salirte de la carretera)
+// ---------------------------------------------------------------------------
+// Perspectiva: z = 1 es el borde del salpicadero; a mayor z, más lejos.
+// Fila en pantalla = HORIZ_Y + ROAD_RANGE / z, y todo ancho se divide por z.
+// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// DIFICULTAD: 1 = suave, 2 = normal, 3 = duro
+// ---------------------------------------------------------------------------
+#define DIFICULTAD    2
 
-#define NUM_POSTS 10   // más postes = sensación de movimiento más fluida/rápida
+#if DIFICULTAD == 1
+  #define ROAD_W_START  128.0f   // semiancho de carretera en la etapa 1
+  #define ROAD_W_MIN    112.0f   // semiancho mínimo al avanzar
+  #define CENTRIFUGAL   0.090f   // cuánto empujan las curvas hacia fuera
+  #define SPEED_Z       0.19f    // avance en z por tick a velocidad máxima
+  #define TRAFFIC_GAP   11.0f     // distancia entre coches (menos = más tráfico)
+#elif DIFICULTAD == 2
+  #define ROAD_W_START  120.0f
+  #define ROAD_W_MIN     100.0f
+  #define CENTRIFUGAL   0.105f
+  #define SPEED_Z       0.22f
+  #define TRAFFIC_GAP   9.0f
+#else
+  #define ROAD_W_START   108.0f
+  #define ROAD_W_MIN     88.0f
+  #define CENTRIFUGAL   0.125f
+  #define SPEED_Z       0.25f
+  #define TRAFFIC_GAP   7.0f
+#endif
+#define ROAD_W_STEP     5.0f     // lo que se estrecha en cada etapa
+#define NUM_POSTS     20       // postes por lado
+#define POST_SPACING  0.6f     // separación en profundidad
+#define Z_MAX         (1.0f + NUM_POSTS * POST_SPACING)
 
 #define DASH_W  SCALEPX(96)                          // 40
 #define DASH_X  (CX - DASH_W/2)
@@ -278,9 +322,8 @@ static const int16_t SIN32[32] = {
 
 // Ancho del coche a efectos de colisión -- independiente de DASH_W, se ajusta
 // directamente para calibrar el margen de error (ver nota en la cabecera).
-#define CAR_HALF_WIDTH 9
-#define CAR_HIT_L (CX - CAR_HALF_WIDTH)
-#define CAR_HIT_R (CX + CAR_HALF_WIDTH)
+#define CAR_HALF_WIDTH 33.0f                     // más alto = menos margen
+#define CAR_X_LIMIT    (road_half - CAR_HALF_WIDTH)
 
 // ---------------------------------------------------------------------------
 // Velocidad
@@ -298,33 +341,30 @@ static const int16_t SIN32[32] = {
 #define SPEED_DRAG   (SPEED_MAX / TICKS_TO_STOP_DRAG)
 
 // ---------------------------------------------------------------------------
-// Volante -- ver nota (1) más arriba sobre controls_get_raw_delta_x(0)
+// Volante y curvas -- ESTOS son los números para ajustar el "tacto"
 // ---------------------------------------------------------------------------
-// Ganancia por transición cruda de cuadratura (4 transiciones = 1 clic
-// físico del encoder). Subida ~2.75x respecto al primer pase junto con
-// STEER_LIMIT (ver más abajo) -- antes, en curvas cerradas de stages
-// altos, el volante se quedaba corto: el "contravalor" máximo que podía
-// aportar el volante (STEER_LIMIT/9) no llegaba a compensar la curva
-// más cerrada posible, así que el coche no giraba lo suficiente por
-// mucho que lo intentaras.
-#define STEER_GAIN   880
-// Tope de giro. PXQ(220) en vez de PXQ(80): con las curvas más cerradas
-// del ajuste de dificultad, STEER_LIMIT/9 (el "contravalor" máximo del
-// volante, ver update_curve_and_posts) ahora supera con margen la curva
-// más cerrada posible en el stage más difícil.
-#define STEER_LIMIT  PXQ(220)
+#define STEER_SIGN      1       // pon -1 si gira al revés que el stick
+#define STEER_DEADZONE  100     // zona muerta del stick (0..1000)
+#define STEER_RESPONSE  0.25f   // rapidez con la que el volante sigue al stick
+#define STEER_RATE      3.4f    // desplazamiento lateral máximo (px/tick)
+#define STEER_LIMIT     PXQ(220)   // solo para dibujar el volante
+
+// Trazado por delante: curvatura muestreada cada TRACK_STEP de profundidad
+#define TRACK_STEP      0.5f
+#define TRACK_N         28      // cubre hasta más allá de Z_MAX
+#define CURVE_EASE      4.0f    // entrada/salida progresiva de cada curva
 
 // ---------------------------------------------------------------------------
-// Duraciones de tramo de carretera (en ticks -- no se reescalan, ver cabecera)
+// Tráfico
 // ---------------------------------------------------------------------------
-#define STRAIGHT_MIN    22
-#define STRAIGHT_MAX    45
-#define CURVE_SOFT_MIN  22
-#define CURVE_SOFT_MAX  40
-#define CURVE_HARD_MIN  16
-#define CURVE_HARD_MAX  32
-#define CHICANE_MIN     14
-#define CHICANE_MAX     26
+#define MAX_CARS          5
+#define TRAFFIC_W         48.0f   // ancho y alto de un coche en z = 1 (píxeles)
+#define TRAFFIC_H         34.0f
+#define TRAFFIC_HIT       38.0f   // choque si los centros están más cerca que esto
+#define TRAFFIC_HIT_Z     1.25f   // profundidad a la que alcanzas al coche
+#define LANE_POS          0.58f   // carriles en -LANE_POS, 0, +LANE_POS (x semiancho)
+#define LANE_CHANGE_RATE  0.007f  // velocidad del cambio de carril
+#define OVERTAKE_POINTS   10
 
 // ---------------------------------------------------------------------------
 // Etapas / cuenta atrás
@@ -390,11 +430,6 @@ static void draw_particles(void) {
 // ---------------------------------------------------------------------------
 // Estado del juego
 // ---------------------------------------------------------------------------
-typedef struct {
-    int32_t y_fp;   // profundidad (Q8) -- HORIZ_Y..BASE_Y
-    int32_t cx_fp;  // posición horizontal del poste en ese frame (Q8)
-} Post;
-
 typedef enum {
     ND_TITLE,
     ND_PLAYING,
@@ -415,19 +450,31 @@ static uint32_t play_ticks;
 static int32_t  road_speed;
 static int32_t  top_speed;
 
-static Post posts[NUM_POSTS];
-static int32_t road_curve_vel;
-static int32_t horizon_cx_fp;
-static int32_t steer_angle;
-static int32_t curve_target;
-static int     curve_ticks_left;
+static float   post_z[NUM_POSTS];
+static float   road_half;             // semiancho actual (se estrecha por etapa)
+static float   car_x;                 // posición lateral respecto al centro de la carretera
+static float   steer;                 // volante, -1..1
+static int32_t steer_angle;           // lo mismo en la escala que usa draw_dashboard()
 
-// Banner de "META" a cuadros: se comporta como un poste más (misma
-// profundidad/curva que posts[]), pero dibuja una franja a cuadros de
-// lado a lado de la carretera en vez de dos postes en los bordes.
-// Aparece al pasar de stage y desaparece sola al cruzar el salpicadero.
-static Post finish_post;
-static bool finish_line_active;
+static float   track[TRACK_N];        // curvatura por delante (+ = a la derecha)
+static float   track_frac;            // avance dentro de la muestra actual
+static float   gen_curve, gen_target; // generador de tramos
+static int     gen_left;
+
+typedef struct {
+    float z;            // profundidad (1 = a tu altura)
+    float lane, target; // posición lateral actual y carril al que va (-1..1)
+    float speed;        // fracción de SPEED_Z a la que avanza
+    uint16_t color;
+    bool active;
+} TrafficCar;
+
+static TrafficCar cars[MAX_CARS];
+static float traffic_wait;    // distancia que falta para el siguiente coche
+
+// Banner de "META" a cuadros
+static float finish_z;
+static bool  finish_line_active;
 
 static int      stage;
 static int32_t  countdown_ticks;
@@ -463,223 +510,280 @@ static int centered_x(const char *text, int scale) {
 }
 
 // ---------------------------------------------------------------------------
-// Carretera: postes + generador de curvas
+// Carretera: trazado, proyección y física
 // ---------------------------------------------------------------------------
-static void init_posts(void) {
-    int32_t spacing_fp = PX2FP(ROAD_RANGE) / NUM_POSTS;
-    horizon_cx_fp    = PX2FP(CX);
-    road_curve_vel   = 0;
-    steer_angle      = 0;
-    curve_target     = 0;
-    // Recta de cortesía al empezar la partida (igual que tras un choque,
-    // ver "curve_ticks_left = 120" en nd_tick): antes esto era "= 1", así
-    // que en el primerísimo tick ya se generaba un tramo de CURVA real --
-    // el juego arrancaba literalmente dentro de una curva sin dar tiempo
-    // a nada, y se sentía como si "derivase" solo.
-    curve_ticks_left = TICKS_S * 2;
-    for (int i = 0; i < NUM_POSTS; i++) {
-        posts[i].y_fp  = PX2FP(HORIZ_Y) + (int32_t)i * spacing_fp;
-        posts[i].cx_fp = PX2FP(CX);
-    }
-}
 
-// Elige el siguiente tramo de carretera totalmente al azar (tipo Y
-// dirección), en vez de alternar en una secuencia fija recta/izda/
-// recta/dcha como antes -- con la secuencia fija, en cuanto aprendías el
-// patrón podías anticipar hacia dónde venía la siguiente curva. Ahora
-// cada tramo es independiente: puede haber dos curvas seguidas hacia el
-// mismo lado, una recta corta, una chicane... Los tramos también duran
-// menos ticks que antes, así que hace falta corregir con el volante de
-// forma mucho más continua.
-static void next_curve_segment(void) {
-    int s = clampi(stage - 1, 0, 7);
-    int sign = rnd(2) ? 1 : -1;
+// Siguiente muestra de curvatura. Casi no hay rectas y muchas curvas enlazan
+// en S con la anterior; con el stage son más cerradas y más cortas.
+static float next_track_sample(void) {
+    if (--gen_left <= 0) {
+        int lv = clampi(stage - 1, 0, 7);
+        float sign = rnd(2) ? 1.0f : -1.0f;
+        int straight_prob = clampi(10 - lv*2, 3, 10);
+        int s_prob        = clampi(30 + lv*4, 30, 55);
+        int r = rnd(100);
 
-    int straight_prob = clampi(16 - s*2, 4, 16);   // cada vez menos recta según sube el stage
-    int chicane_prob   = 20;
-    int hard_prob       = clampi(28 + s*4, 28, 56);
-    // el resto (100 - straight - chicane - hard) es curva suave
-
-    int r = rnd(100);
-
-    if (r < straight_prob) {
-        curve_target     = 0;
-        curve_ticks_left = STRAIGHT_MIN + rnd(STRAIGHT_MAX - STRAIGHT_MIN);
-    } else if (r < straight_prob + chicane_prob) {
-        curve_target     = PXQ(3 + rnd(3)) * sign;
-        curve_ticks_left = CHICANE_MIN + rnd(CHICANE_MAX - CHICANE_MIN);
-    } else if (r < straight_prob + chicane_prob + hard_prob) {
-        curve_target     = PXQ(7 + rnd(5 + s)) * sign;
-        curve_ticks_left = CURVE_HARD_MIN + rnd(CURVE_HARD_MAX - CURVE_HARD_MIN);
-    } else {
-        curve_target     = PXQ(3 + rnd(4)) * sign;
-        curve_ticks_left = CURVE_SOFT_MIN + rnd(CURVE_SOFT_MAX - CURVE_SOFT_MIN);
-    }
-}
-
-static void update_curve_and_posts(void) {
-    if (--curve_ticks_left <= 0) next_curve_segment();
-
-    if (road_speed == 0) {
-        road_curve_vel = 0;
-    } else {
-        // Cuanto más rápido vas, más "cierra" la curva percibida (igual que el original).
-        int spd_px  = FP2PX(road_speed) + 1;
-        int spd_cap = FP2PX(SPEED_MAX) + 1;
-        if (spd_px > spd_cap) spd_px = spd_cap;
-        int32_t scaled_target = curve_target * spd_px / spd_cap;
-
-        road_curve_vel += (scaled_target - road_curve_vel) / 5;  // antes /8 -- la curva
-                                                                   // "entra" más rápido,
-                                                                   // hay que reaccionar antes
-
-        horizon_cx_fp += road_curve_vel;
-        int32_t hlim = PX2FP(PLAY_W/2 - ROAD_HW_FAR*2);
-        if (horizon_cx_fp > PX2FP(CX)+hlim) horizon_cx_fp = PX2FP(CX)+hlim;
-        if (horizon_cx_fp < PX2FP(CX)-hlim) horizon_cx_fp = PX2FP(CX)-hlim;
-    }
-
-    // steer_vel solo se aplica si el coche se mueve -- si está parado, el
-    // volante puede girar (cosmético, ver draw_dashboard) pero la
-    // carretera no debe desplazarse: antes "derivaba" aunque road_speed
-    // fuera 0, porque steer_vel se restaba a los postes igualmente.
-    int32_t steer_vel = (road_speed > 0) ? (steer_angle / 9) : 0;
-
-    for (int i = 0; i < NUM_POSTS; i++) {
-        posts[i].y_fp += road_speed;
-
-        int t = (FP2PX(posts[i].y_fp) - HORIZ_Y) * 256 / ROAD_RANGE;
-        if (t < 0) t = 0;
-        if (t > 256) t = 256;
-
-        posts[i].cx_fp += (road_curve_vel - steer_vel) * t / 256;
-
-        if (posts[i].y_fp >= PX2FP(BASE_Y)) {
-            posts[i].y_fp  -= PX2FP(ROAD_RANGE);
-            posts[i].cx_fp  = horizon_cx_fp;
+        if (r < straight_prob) {
+            gen_target = 0.0f;
+            gen_left   = 8 + rnd(10);
+        } else if (r < straight_prob + s_prob && gen_target != 0.0f) {
+            // Curva en S: latigazo al lado contrario
+            float side = gen_target > 0.0f ? -1.0f : 1.0f;
+            gen_target = side * (float)(15 + lv + rnd(5));
+            gen_left   = 16 + rnd(16 - lv);
+        } else {
+            gen_target = sign * (float)(12 + lv + rnd(8));
+            gen_left   = 16 + rnd(26 - lv*2);
         }
     }
+    float d = gen_target - gen_curve;
+    if (d >  CURVE_EASE) d =  CURVE_EASE;
+    if (d < -CURVE_EASE) d = -CURVE_EASE;
+    gen_curve += d;
+    return gen_curve;
+}
 
-    // El banner de meta se mueve igual que un poste, pero sin
-    // "envolver" al llegar abajo -- simplemente desaparece.
+// Recta por delante (salida y después de un choque).
+static void reset_track(void) {
+    memset(track, 0, sizeof(track));
+    track_frac = 0.0f;
+    gen_curve  = gen_target = 0.0f;
+    gen_left   = 16;
+    car_x      = 0.0f;
+    steer      = 0.0f;
+    steer_angle = 0;
+    memset(cars, 0, sizeof(cars));
+    traffic_wait = 12.0f;          // un respiro al salir y tras un choque
+}
+
+static void init_road(void) {
+    road_half = ROAD_W_START;
+    reset_track();
+    for (int i = 0; i < NUM_POSTS; i++) post_z[i] = 1.0f + i * POST_SPACING;
+}
+
+// Desviación lateral del centro de la carretera a una distancia d del coche
+// (integra dos veces la curvatura del trazado).
+static float road_offset(float d) {
+    float x = 0.0f, slope = 0.0f, len = TRACK_STEP - track_frac;
+    for (int i = 0; i < TRACK_N && d > 0.0f; i++) {
+        float s = d < len ? d : len;
+        x     += slope * s + 0.5f * track[i] * s * s;
+        slope += track[i] * s;
+        d     -= s;
+        len    = TRACK_STEP;
+    }
+    return x;
+}
+
+// Centro de la carretera en pantalla a profundidad z.
+static int road_center_x(float z) {
+    return CX + (int)((road_offset(z - 1.0f) - car_x) / z);
+}
+
+static int road_row(float z) { return HORIZ_Y + (int)(ROAD_RANGE / z); }
+
+// Posición del volante (-1..1) según la posición del stick de J1.
+static float read_stick(void) {
+    int v = STEER_SIGN * (int)controls_debug_axis_normalized(0);   // eje X de J1
+    int mag = v < 0 ? -v : v;
+    if (mag <= STEER_DEADZONE) return 0.0f;
+    float n = (float)(mag - STEER_DEADZONE) / (float)(1000 - STEER_DEADZONE);
+    if (n > 1.0f) n = 1.0f;
+    n *= 0.5f + 0.5f * n;              // más precisión cerca del centro
+    return v < 0 ? -n : n;
+}
+
+static void update_traffic(float dz);
+
+static void update_road(float target_steer) {
+    float v = (float)road_speed / (float)SPEED_MAX;       // 0..1
+
+    steer += (target_steer - steer) * STEER_RESPONSE;
+    steer_angle = (int32_t)(steer * STEER_LIMIT);
+
+    // El volante desplaza el coche y la curva lo empuja hacia fuera.
+    car_x += steer * STEER_RATE * v - track[0] * CENTRIFUGAL * v * v;
+
+    float dz = SPEED_Z * v;
+
+    // La carretera se estrecha poco a poco al subir de etapa.
+    float w = ROAD_W_START - ROAD_W_STEP * (stage - 1);
+    if (w < ROAD_W_MIN) w = ROAD_W_MIN;
+    if (road_half > w) road_half -= 0.05f;
+
+    track_frac += dz;
+    while (track_frac >= TRACK_STEP) {
+        track_frac -= TRACK_STEP;
+        memmove(track, track + 1, sizeof(track) - sizeof(track[0]));
+        track[TRACK_N - 1] = next_track_sample();
+    }
+
+    for (int i = 0; i < NUM_POSTS; i++) {
+        post_z[i] -= dz;
+        if (post_z[i] < 1.0f) post_z[i] += NUM_POSTS * POST_SPACING;
+    }
+
+    update_traffic(dz);
+
     if (finish_line_active) {
-        finish_post.y_fp += road_speed;
+        finish_z -= dz;
+        if (finish_z < 1.0f) finish_line_active = false;
+    }
+}
 
-        int t = (FP2PX(finish_post.y_fp) - HORIZ_Y) * 256 / ROAD_RANGE;
-        if (t < 0) t = 0;
-        if (t > 256) t = 256;
+static void spawn_car(void) {
+    static const uint16_t colors[] = {
+        COLOR_CYAN, COLOR_MAGENTA, COLOR_GREEN, COLOR_YELLOW, COLOR_RED, COLOR_BLUE
+    };
+    for (int i = 0; i < MAX_CARS; i++) {
+        TrafficCar *c = &cars[i];
+        if (c->active) continue;
+        int lane = rnd(3) - 1;                               // -1, 0, 1
+        c->lane = c->target = lane * LANE_POS;
+        if (stage >= 2 && rnd(100) < clampi(10 + stage*8, 0, 50)) {
+            int to = (lane == 0) ? (rnd(2) ? 1 : -1) : 0;    // al carril de al lado
+            c->target = to * LANE_POS;
+        }
+        c->z      = Z_MAX;
+        c->speed  = 0.50f + rnd(12) / 100.0f;
+        c->color  = colors[rnd(6)];
+        c->active = true;
+        return;
+    }
+}
 
-        finish_post.cx_fp += (road_curve_vel - steer_vel) * t / 256;
+// dz = lo que has avanzado tú en este tick.
+static void update_traffic(float dz) {
+    // Los coches salen según avanzas, nunca dos juntos: siempre hay hueco.
+    traffic_wait -= dz;
+    if (traffic_wait <= 0.0f) {
+        spawn_car();
+        float gap = TRAFFIC_GAP - 0.4f * (stage - 1);
+        if (gap < TRAFFIC_GAP * 0.65f) gap = TRAFFIC_GAP * 0.65f;
+        traffic_wait = gap + rnd(30) / 10.0f;
+    }
 
-        if (finish_post.y_fp >= PX2FP(BASE_Y)) {
-            finish_line_active = false;
+    for (int i = 0; i < MAX_CARS; i++) {
+        TrafficCar *c = &cars[i];
+        if (!c->active) continue;
+
+        c->z -= dz - SPEED_Z * c->speed;
+
+        // Solo cambian de carril estando lejos, para que dé tiempo a reaccionar.
+        if (c->z > 4.5f) {
+            float d = c->target - c->lane;
+            if (d >  LANE_CHANGE_RATE) d =  LANE_CHANGE_RATE;
+            if (d < -LANE_CHANGE_RATE) d = -LANE_CHANGE_RATE;
+            c->lane += d;
+        }
+
+        if (c->z < 0.9f) {                 // adelantado
+            c->active = false;
+            if (!demo) player_score += OVERTAKE_POINTS;
+        } else if (c->z > Z_MAX + 0.5f) {  // se te ha escapado
+            c->active = false;
         }
     }
 }
 
-static bool check_offroad(void) {
-    int closest_y = HORIZ_Y;
-    int32_t closest_cx = PX2FP(CX);
-
-    for (int i = 0; i < NUM_POSTS; i++) {
-        int y = FP2PX(posts[i].y_fp);
-        if (y < HORIZ_Y || y >= BASE_Y) continue;
-        if (y > closest_y) { closest_y = y; closest_cx = posts[i].cx_fp; }
+static bool check_traffic(void) {
+    for (int i = 0; i < MAX_CARS; i++) {
+        const TrafficCar *c = &cars[i];
+        if (!c->active || c->z > TRAFFIC_HIT_Z) continue;
+        float d = car_x - c->lane * road_half;
+        if (d < TRAFFIC_HIT && d > -TRAFFIC_HIT) return true;
     }
-    if (closest_y == HORIZ_Y) return false;
-
-    int t  = (closest_y - HORIZ_Y) * 256 / ROAD_RANGE;
-    if (t > 256) t = 256;
-    int t2 = t*t/256;
-    int hw = ROAD_HW_FAR + (ROAD_HW_NEAR - ROAD_HW_FAR) * t2 / 256;
-    int cx = FP2PX(closest_cx);
-
-    int road_l = cx - hw, road_r = cx + hw;
-    if (road_l >= CAR_HIT_L) return true;   // el coche se sale por la izquierda
-    if (road_r <= CAR_HIT_R) return true;   // el coche se sale por la derecha
     return false;
 }
 
+static bool check_offroad(void) {
+    return car_x > CAR_X_LIMIT || car_x < -CAR_X_LIMIT;
+}
+
+// Rectángulo recortado a la franja de carretera.
+static void road_rect(int x, int y, int w, int h, uint16_t color) {
+    if (x < PLAY_X)            { w -= PLAY_X - x; x = PLAY_X; }
+    if (y < HORIZ_Y + 1)       { h -= HORIZ_Y + 1 - y; y = HORIZ_Y + 1; }
+    if (x + w > PLAY_X+PLAY_W) w = PLAY_X+PLAY_W - x;
+    if (y + h > BASE_Y)        h = BASE_Y - y;
+    if (w > 0 && h > 0) renderer_fill_rect(x, y, w, h, color);
+}
+
+// Un coche visto desde atrás, escalado por la distancia.
+static void draw_traffic_car(const TrafficCar *c) {
+    int w = (int)(TRAFFIC_W / c->z);  if (w < 5) w = 5;
+    int h = (int)(TRAFFIC_H / c->z);  if (h < 3) h = 3;
+    int cx = road_center_x(c->z) + (int)(c->lane * road_half / c->z);
+    int x = cx - w/2;
+    int y = road_row(c->z) - h;
+
+    if (w < 12) {                      // muy lejos: solo una mancha de color
+        road_rect(x, y, w, h, c->color);
+        return;
+    }
+    uint16_t lights = (c->color == COLOR_RED) ? COLOR_YELLOW : COLOR_RED;
+
+    road_rect(x,         y + h*3/4, w/5, h - h*3/4, COLOR_WHITE);    // ruedas
+    road_rect(x + w-w/5, y + h*3/4, w/5, h - h*3/4, COLOR_WHITE);
+    road_rect(x + w/5,   y,         w - 2*(w/5), h*2/5, c->color);   // cabina
+    road_rect(x + w/4+1, y + h/10+1, w - 2*(w/4) - 2, h/4, COLOR_BLACK);  // luneta
+    road_rect(x,         y + h*2/5, w, h*2/5, c->color);             // carrocería
+    road_rect(x + 2,     y + h/2,   w/5, h/6 + 1, lights);           // pilotos
+    road_rect(x + w-2-w/5, y + h/2, w/5, h/6 + 1, lights);
+    road_rect(x + w*2/5, y + h*5/8, w/5, h/10 + 1, COLOR_WHITE);     // matrícula
+
+    // Intermitente mientras cambia de carril
+    float d = c->target - c->lane;
+    if (c->z > 4.5f && (d > 0.01f || d < -0.01f) && (blink/8) % 2 == 0)
+        road_rect(d > 0 ? x + w : x - 3, y + h/2, 3, 3, COLOR_YELLOW);
+}
+
+// Del más lejano al más cercano, para que el de delante tape al de atrás.
+static void draw_traffic(void) {
+    bool done[MAX_CARS] = { false };
+    for (int n = 0; n < MAX_CARS; n++) {
+        int far = -1;
+        for (int i = 0; i < MAX_CARS; i++)
+            if (cars[i].active && !done[i] && (far < 0 || cars[i].z > cars[far].z)) far = i;
+        if (far < 0) return;
+        done[far] = true;
+        draw_traffic_car(&cars[far]);
+    }
+}
+
 static void draw_road(void) {
-    // Repinta toda la franja de carretera cada frame (evita estelas de
-    // postes que ya se movieron -- el framebuffer del renderer no se
-    // borra solo).
     renderer_fill_rect(PLAY_X, HORIZ_Y, PLAY_W, ROAD_RANGE, COLOR_BLACK);
     renderer_fill_rect(PLAY_X, HORIZ_Y, PLAY_W, 1, COLOR_WHITE);
 
+    // Postes: verticales, apoyados en el suelo, más grandes cuanto más cerca.
     for (int i = 0; i < NUM_POSTS; i++) {
-        int y = FP2PX(posts[i].y_fp);
-        if (y < HORIZ_Y || y >= BASE_Y) continue;
+        float z = post_z[i];
+        int y  = road_row(z);
+        int cx = road_center_x(z);
+        int hw = (int)(road_half / z);
+        int w  = (int)(8.0f / z);   if (w < 2) w = 2;
+        int h  = (int)(20.0f / z);  if (h < 2) h = 2;
 
-        int t  = (y - HORIZ_Y) * 256 / ROAD_RANGE;
-        if (t < 0) t = 0;
-        if (t > 256) t = 256;
-        int t2 = t*t/256;
-
-        int sz = 1 + t2*6/256;             // ~1px lejos .. ~7px cerca
-        if (sz < 2) sz = 2;
-
-        int cx = FP2PX(posts[i].cx_fp);
-        int hw = ROAD_HW_FAR + (ROAD_HW_NEAR - ROAD_HW_FAR) * t2 / 256;
-
-        int plx = cx - hw - sz - 1;
-        int prx = cx + hw + 1;
-
-        // Recorta el cuadrado del poste para que no invada ni la línea del
-        // horizonte por arriba ni la franja del salpicadero por abajo --
-        // sin esto, los postes más cercanos (los más grandes) asomaban un
-        // poco dentro de la zona del salpicadero y draw_dashboard() los
-        // tapaba con su fondo negro al dibujarse después.
-        int ry = y - sz/2;
-        int rh = sz;
-        if (ry < HORIZ_Y+1)      { rh -= (HORIZ_Y+1 - ry); ry = HORIZ_Y+1; }
-        if (ry + rh > BASE_Y)    { rh = BASE_Y - ry; }
-        if (rh <= 0) continue;
-
-        if (plx >= PLAY_X && plx+sz < PLAY_X+PLAY_W)
-            renderer_fill_rect(plx, ry, sz, rh, COLOR_WHITE);
-        if (prx >= PLAY_X && prx+sz < PLAY_X+PLAY_W)
-            renderer_fill_rect(prx, ry, sz, rh, COLOR_WHITE);
+        road_rect(cx - hw - w, y - h, w, h, COLOR_WHITE);
+        road_rect(cx + hw,     y - h, w, h, COLOR_WHITE);
     }
 
-    // Banner de "META" a cuadros, de lado a lado de la carretera --
-    // mismo cálculo de perspectiva (t, t2, hw) que los postes de arriba,
-    // solo que en vez de dos marcas en los bordes es una franja entera.
+    // Banner de "META" a cuadros, de lado a lado de la carretera
     if (finish_line_active) {
-        int y = FP2PX(finish_post.y_fp);
-        if (y >= HORIZ_Y && y < BASE_Y) {
-            int t = (y - HORIZ_Y) * 256 / ROAD_RANGE;
-            if (t < 0) t = 0;
-            if (t > 256) t = 256;
-            int t2 = t*t/256;
-
-            int barh = 2 + t2*5/256;           // ~2px lejos .. ~7px cerca
-            int cx   = FP2PX(finish_post.cx_fp);
-            int hw   = ROAD_HW_FAR + (ROAD_HW_NEAR - ROAD_HW_FAR) * t2 / 256;
-
-            int ry = y - barh/2;
-            int rh = barh;
-            if (ry < HORIZ_Y+1)   { rh -= (HORIZ_Y+1 - ry); ry = HORIZ_Y+1; }
-            if (ry + rh > BASE_Y) { rh = BASE_Y - ry; }
-
-            if (rh > 0) {
-                // Blanco/amarillo alternando (negro sería invisible sobre
-                // el fondo de la carretera) -- ancho de cuadro creciente
-                // con la perspectiva, igual que el resto de la carretera.
-                int sq = 3 + t2*8/256;
-                if (sq < 3) sq = 3;
-                int l = cx - hw, r = cx + hw;
-                if (l < PLAY_X) l = PLAY_X;
-                if (r > PLAY_X+PLAY_W) r = PLAY_X+PLAY_W;
-                int idx = 0;
-                for (int x = l; x < r; x += sq, idx++) {
-                    int w = sq;
-                    if (x + w > r) w = r - x;
-                    renderer_fill_rect(x, ry, w, rh, (idx & 1) ? COLOR_YELLOW : COLOR_WHITE);
-                }
-            }
+        int y  = road_row(finish_z);
+        int cx = road_center_x(finish_z);
+        int hw = (int)(road_half / finish_z);
+        int h  = 2 + (int)(6.0f / finish_z);
+        int sq = 3 + (int)(10.0f / finish_z);
+        int idx = 0;
+        for (int x = cx - hw; x < cx + hw; x += sq, idx++) {
+            int w = (x + sq > cx + hw) ? cx + hw - x : sq;
+            road_rect(x, y - h, w, h, (idx & 1) ? COLOR_YELLOW : COLOR_WHITE);
         }
     }
+
+    draw_traffic();
 }
 
 // ---------------------------------------------------------------------------
@@ -695,8 +799,9 @@ static void draw_dashboard(void) {
     // capó se sesga entre su borde lejano y su borde cercano ("skew"),
     // para que dé la sensación de girar/apuntar en perspectiva y no solo
     // de desplazarse en bloque.
-    int lean = clampi((int)((int64_t)steer_angle * 16 / STEER_LIMIT), -16, 16);
-    int skew = clampi((int)((int64_t)steer_angle * 11 / STEER_LIMIT), -11, 11);
+    // Poco movimiento: ahora quien se desplaza es la carretera.
+    int lean = clampi((int)((int64_t)steer_angle * 5 / STEER_LIMIT), -5, 5);
+    int skew = clampi((int)((int64_t)steer_angle * 9 / STEER_LIMIT), -9, 9);
     int dx = DASH_X + lean;
     int bot = dy + DASH_H;
 
@@ -815,12 +920,26 @@ static void game_init(void) {
     stage_bonus_ticks = 0;
     finish_line_active = false;
     crash_flash_ticks = 0;
-    init_posts();
+    init_road();
 }
 
-static void demo_ai(void) {
-    road_speed  = SPEED_MAX / 2;
-    steer_angle = steer_angle * 252 / 256;
+// Piloto de la demo: compensa la curva y vuelve al centro.
+static float demo_ai(void) {
+    road_speed = SPEED_MAX / 2;
+
+    // Aparta el coche del que tenga delante más cerca.
+    const TrafficCar *near = NULL;
+    for (int i = 0; i < MAX_CARS; i++)
+        if (cars[i].active && cars[i].z < 7.0f && (!near || cars[i].z < near->z)) near = &cars[i];
+
+    float goal = 0.0f;
+    if (near) {
+        if (near->lane > 0.2f)       goal = -0.4f * road_half;
+        else if (near->lane < -0.2f) goal =  0.4f * road_half;
+        else                         goal = (car_x < 0.0f ? -1.0f : 1.0f) * (CAR_X_LIMIT - 8.0f);
+    }
+    float t = track[1] * CENTRIFUGAL * 0.5f / STEER_RATE + (goal - car_x) / 30.0f;
+    return t > 1.0f ? 1.0f : (t < -1.0f ? -1.0f : t);
 }
 
 static void nd_tick(void) {
@@ -864,8 +983,10 @@ static void nd_tick(void) {
     case ND_PLAYING: {
         if (!demo && controls_button_pressed(BTN_IDX_J2_SW)) { g_done = true; break; }
 
+        float target_steer;
+
         if (demo) {
-            demo_ai();
+            target_steer = demo_ai();
         } else {
             bool accel = controls_button_down(BTN_IDX_J1_A);
             bool brake = controls_button_down(BTN_IDX_J1_B);
@@ -880,9 +1001,7 @@ static void nd_tick(void) {
                 if (road_speed < 0) road_speed = 0;
             }
 
-            int enc = controls_get_raw_delta_x(0);
-            if (enc) steer_angle += (int32_t)enc * STEER_GAIN;
-            steer_angle = clampi(steer_angle, -STEER_LIMIT, STEER_LIMIT);
+            target_steer = read_stick();
         }
 
         if (road_speed > top_speed) top_speed = road_speed;
@@ -894,16 +1013,13 @@ static void nd_tick(void) {
             (uint8_t)clampi((int)(road_speed * 255 / SPEED_MAX), 0, 255)
         );
 
-        // Derrape: velocidad alta + volante girado a fondo (ambos por
-        // encima de ~60% de su máximo). Ninguno de los dos umbrales es
-        // sagrado -- si se activa demasiado (o demasiado poco), son los
-        // primeros números a tocar.
+        // Chirrido: cerca del borde, o a fondo de volante yendo rápido.
         {
-            int32_t steer_abs = steer_angle < 0 ? -steer_angle : steer_angle;
-            bool skidding = (road_speed > SPEED_MAX * 3/5)
-                         && (steer_abs  > STEER_LIMIT * 3/5);
-            if (skidding) sound_skid_start();
-            else          sound_skid_stop();
+            bool fast = road_speed > SPEED_MAX * 2/5;
+            bool edge = car_x > CAR_X_LIMIT * 0.7f || car_x < -CAR_X_LIMIT * 0.7f;
+            bool hard = steer > 0.85f || steer < -0.85f;
+            if (fast && (edge || hard)) sound_skid_start();
+            else                        sound_skid_stop();
         }
 
         if (km_acc_fp >= km_stage_target) {
@@ -915,8 +1031,7 @@ static void nd_tick(void) {
             stage_bonus_flash = true;
             stage_bonus_ticks = TICKS_S*3;
             finish_line_active = true;
-            finish_post.y_fp   = PX2FP(HORIZ_Y);
-            finish_post.cx_fp  = horizon_cx_fp;
+            finish_z           = Z_MAX;
             sound_effect_success();
         }
         if (stage_bonus_ticks > 0 && --stage_bonus_ticks == 0) stage_bonus_flash = false;
@@ -929,7 +1044,7 @@ static void nd_tick(void) {
             }
         }
 
-        update_curve_and_posts();
+        update_road(target_steer);
         update_particles();
 
         if (!demo) {
@@ -947,15 +1062,9 @@ static void nd_tick(void) {
             }
         }
 
-        if (road_speed > 0 && check_offroad()) {
+        if ((road_speed > 0 && check_offroad()) || check_traffic()) {
             spawn_explosion(CX, DASH_Y-6, 28);
             road_speed       = 0;
-            steer_angle      = 0;
-            road_curve_vel   = 0;
-            curve_target     = 0;
-            curve_ticks_left = 120;
-            horizon_cx_fp    = PX2FP(CX);
-            for (int i = 0; i < NUM_POSTS; i++) posts[i].cx_fp = PX2FP(CX);
             countdown_ticks -= 8*TICKS_S;    // antes 5s -- salirse pesa más
             if (countdown_ticks < 0) countdown_ticks = 0;
             sound_engine_set_speed(0);
@@ -974,7 +1083,7 @@ static void nd_tick(void) {
         if (crash_flash_ticks > 0) crash_flash_ticks--;
         if (--pause_ticks <= 0) {
             road_speed  = 0;
-            steer_angle = 0;
+            reset_track();           // de vuelta al centro, en recta
             state = ND_PLAYING;
         }
         break;
@@ -1042,8 +1151,8 @@ static void nd_draw(void) {
         draw_title_road(PLAY_Y + 42, PLAY_Y + 108);
         renderer_draw_text(centered_x("PULSA PARA JUGAR",2), PLAY_Y + 120, "PULSA PARA JUGAR", COLOR_WHITE, COLOR_BLACK, 2);
         if (bon)
-            renderer_draw_text(centered_x("LLEGA LO MAS LEJOS QUE PUEDAS",1), PLAY_Y + 146,
-                                "LLEGA LO MAS LEJOS QUE PUEDAS", COLOR_YELLOW, COLOR_BLACK, 1);
+            renderer_draw_text(centered_x("ADELANTA Y ESQUIVA EL TRAFICO",1), PLAY_Y + 146,
+                                "ADELANTA Y ESQUIVA EL TRAFICO", COLOR_YELLOW, COLOR_BLACK, 1);
         renderer_draw_text(centered_x("A:ACELERA  B:FRENA  STICK:VOLANTE",1), PLAY_Y + 162,
                             "A:ACELERA  B:FRENA  STICK:VOLANTE", COLOR_WHITE, COLOR_BLACK, 1);
         renderer_draw_text(centered_x("CLICK STICK 2: SALIR",1), PLAY_Y + 176, "CLICK STICK 2: SALIR", COLOR_WHITE, COLOR_BLACK, 1);

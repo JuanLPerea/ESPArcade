@@ -33,3 +33,11 @@ const game_entry_t games_list[NUM_GAMES] = {
     
     
 };
+
+// Mismo orden que games_list[]
+const int games_hs_id[NUM_GAMES] = {
+    MH_GAME_ID,   CMD_GAME_ID,  PONG_GAME_ID, SI_GAME_ID,
+    AS_GAME_ID,   BRK_GAME_ID,  SCR_GAME_ID,  SN_GAME_ID,
+    LL_GAME_ID,   ND_GAME_ID,   PM_GAME_ID,   PT_GAME_ID,
+    FR_GAME_ID,   TT_GAME_ID,
+};

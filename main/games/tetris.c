@@ -47,11 +47,11 @@
  *    siguiente pieza y la decoración del menú.
  *  - HUD: los borrados de puntuación/nivel ya no pisan los bordes de los
  *    tableros (HUD_CLEAR_X/W).
- *  - GAME OVER por jugador: cuando un jugador pierde, su tablero muestra un
- *    cuadro "GAME OVER" (draw_game_over_box) que se queda en pantalla
- *    mientras el otro jugador sigue jugando, tanto en 1 como en 2 jugadores.
- *    over_drawn[] recuerda en qué tablero ya está dibujado. Si se pasa por la
- *    pantalla de récords (que machaca el campo), se redibuja todo.
+ *  - 2 jugadores, ataque: al hacer líneas se le añaden ladrillos al rival
+ *    (GARBAGE_PER_LINES), en huecos de filas donde ya tiene piezas.
+ *  - 2 jugadores, final: en cuanto uno pierde se acaba la partida y sale
+ *    "PLAYER 1/2 WINS!" (o "EMPATE!" si pierden a la vez).
+ *  - 1 jugador: al perder sale el cuadro "GAME OVER" en su tablero.
  *  - Controles de partida (ambos jugadores): stick hacia abajo = caída
  *    rápida (antes el botón B); B gira al revés que A; el movimiento lateral
  *    necesita MOVE_STEP de recorrido por columna y repite suave al mantener
@@ -328,6 +328,18 @@ static const int START_LEVEL_IDX[START_LEVELS] = { 0, 2, 4, 6, 8 };
 #define LINE_CLEAR_MS  500
 #define LINE_FLASH_MS  100
 #define FLASH_CELL       8   // valor "visual" especial: celda en fase blanca del parpadeo
+#define GARBAGE_CELL     9   // ladrillo enviado por el rival (se guarda en board[][])
+
+// 2 jugadores: ladrillos que recibe el rival según las líneas hechas de una vez.
+// Para ataques más duros, p.ej.: { 0, 1, 3, 5, 8 }
+static const int GARBAGE_PER_LINES[5] = { 0, 1, 2, 3, 4 };
+
+#define BRICK_COLOR   0xB2C4   // naranja teja (RGB565)
+#define BRICK_MORTAR  0xC618   // gris claro (juntas)
+
+#define WIN_MSG_MS      2500   // tiempo mostrando el ganador antes de pedir iniciales
+#define WINNER_NONE     (-1)
+#define WINNER_DRAW       2
 
 // ---------------------------------------------------------------------------
 // Estado por jugador
@@ -402,6 +414,8 @@ static int      prev_next_hud[2]  = { -1, -1 };
 static bool     prev_active_hud[2] = { true, true };
 static bool     over_drawn[2] = { false, false };   // cartel GAME OVER ya dibujado en el tablero de cada jugador
 static char     prev_bottom_msg[40] = "";
+static int      winner = WINNER_NONE;   // 0 = J1, 1 = J2, WINNER_DRAW = empate
+static bool     winner_drawn = false;
 
 //static int rnd(int n) { return n > 0 ? rand() % n : 0; }
 
@@ -499,6 +513,61 @@ static int clear_full_lines(PlayerState *p) {
     return lines;
 }
 
+// ¿Ocupa la pieza que está cayendo esta celda del tablero?
+static bool active_piece_at(const PlayerState *p, int row, int col) {
+    if (p->clearing_ms > 0) return false;
+    return piece_cell(p->piece, p->rotation, row - p->py, col - p->px);
+}
+
+/*
+ * Pone UN ladrillo al azar en un hueco de una fila donde el jugador ya tenga
+ * algo colocado (con el tablero vacío, en la fila de abajo). Reglas:
+ *  - nunca completa una fila (sería regalarle una línea);
+ *  - nunca cae encima de la pieza que está moviendo;
+ *  - se prefieren huecos sin nada encima, para que no le tape agujeros.
+ */
+static void add_garbage_brick(PlayerState *p) {
+    int open[BOARD_ROWS * BOARD_COLS], buried[BOARD_ROWS * BOARD_COLS];
+    int n_open = 0, n_buried = 0;
+    bool covered[BOARD_COLS] = { false };   // hay algún bloque más arriba en la columna
+    bool empty_board = true;
+
+    for (int r = 0; r < BOARD_ROWS; r++)
+        for (int c = 0; c < BOARD_COLS; c++)
+            if (p->board[r][c]) empty_board = false;
+
+    for (int r = HIDDEN_ROWS; r < BOARD_ROWS; r++) {
+        int used = 0;
+        for (int c = 0; c < BOARD_COLS; c++) if (p->board[r][c]) used++;
+
+        bool eligible = empty_board ? (r == BOARD_ROWS - 1)
+                                    : (used > 0 && used < BOARD_COLS - 1);
+        if (eligible) {
+            for (int c = 0; c < BOARD_COLS; c++) {
+                if (p->board[r][c] || active_piece_at(p, r, c)) continue;
+                if (covered[c]) buried[n_buried++] = r * BOARD_COLS + c;
+                else            open[n_open++]     = r * BOARD_COLS + c;
+            }
+        }
+        for (int c = 0; c < BOARD_COLS; c++) if (p->board[r][c]) covered[c] = true;
+    }
+
+    int cell;
+    if (n_open)        cell = open[rand() % n_open];
+    else if (n_buried) cell = buried[rand() % n_buried];
+    else return;
+    p->board[cell / BOARD_COLS][cell % BOARD_COLS] = GARBAGE_CELL;
+}
+
+// En 2 jugadores, ataca al rival de "attacker" según las líneas que ha hecho.
+static void send_garbage(const PlayerState *attacker, int lines) {
+    if (num_players != 2) return;
+    PlayerState *rival = &pl[attacker == &pl[0] ? 1 : 0];
+    if (!rival->active) return;
+    if (lines > 4) lines = 4;
+    for (int i = 0; i < GARBAGE_PER_LINES[lines]; i++) add_garbage_brick(rival);
+}
+
 // Saca la siguiente pieza; si no cabe, este jugador ha perdido.
 static void spawn_or_die(PlayerState *p) {
     spawn_piece(p);
@@ -518,6 +587,7 @@ static void lock_and_spawn(PlayerState *p) {
         // Efecto: 4 líneas ("tetris") = powerup; 1-3 líneas = coin.
         if (lines >= 4) sound_effect_powerup();
         else            sound_effect_coin();
+        send_garbage(p, lines);
         // Pausa: las filas se quitan y sale la siguiente pieza al acabar
         // (finish_line_clear, llamado desde player_gravity_tick).
         p->clearing_ms = LINE_CLEAR_MS;
@@ -774,6 +844,7 @@ static void draw_field_static(void) {
     prev_next_hud[0]  = prev_next_hud[1]  = -1;
     prev_active_hud[0] = prev_active_hud[1] = true;
     over_drawn[0] = over_drawn[1] = false;
+    winner_drawn = false;
     prev_bottom_msg[0] = '\0';
     board_static_drawn = true;
     renderer_flush();
@@ -816,6 +887,17 @@ static void draw_flash_block(int x, int y, int size) {
     renderer_fill_rect(x, y + size - 1, size - 1, 1, COLOR_BLACK);
 }
 
+// Ladrillo enviado por el rival: dos hiladas con juntas.
+static void draw_brick_block(int x, int y, int size) {
+    int s = size - 1;
+    renderer_fill_rect(x, y, s, s, BRICK_COLOR);
+    renderer_fill_rect(x, y + s / 2, s, 1, BRICK_MORTAR);                       // junta horizontal
+    renderer_fill_rect(x + s / 2, y, 1, s / 2, BRICK_MORTAR);                   // junta de arriba
+    renderer_fill_rect(x + s / 4, y + s / 2 + 1, 1, s - s / 2 - 1, BRICK_MORTAR); // junta de abajo
+    renderer_fill_rect(x + s, y, 1, size, COLOR_BLACK);
+    renderer_fill_rect(x, y + s, s, 1, COLOR_BLACK);
+}
+
 // Redibuja solo las celdas del tablero (fijas + pieza activa) que han
 // cambiado desde el ultimo fotograma -- evita tener que rastrear a
 // mano la posicion anterior de la pieza.
@@ -830,6 +912,7 @@ static void draw_board_if_changed(PlayerState *p, int idx) {
             if (visual[r][c] == p->visual_prev[r][c]) continue;
             int sx = bx + c * CELL_SIZE, sy = BOARD_Y + r * CELL_SIZE;
             if (visual[r][c] == FLASH_CELL) draw_flash_block(sx, sy, CELL_SIZE);
+            else if (visual[r][c] == GARBAGE_CELL) draw_brick_block(sx, sy, CELL_SIZE);
             else if (visual[r][c])          draw_block(sx, sy, CELL_SIZE, visual[r][c] - 1);
             else                            renderer_fill_rect(sx, sy, CELL_SIZE, CELL_SIZE, COLOR_BLACK);
             p->visual_prev[r][c] = visual[r][c];
@@ -902,6 +985,22 @@ static void draw_game_over_box(int idx) {
     draw_text_centered_in(bx, BOARD_W, y + 27, "OVER", COLOR_YELLOW, 2);
 }
 
+// Cartel del ganador (2 jugadores), centrado sobre toda la pantalla.
+static void draw_winner_box(void) {
+    const int box_w = 200, box_h = 46;
+    int x = (SCREEN_W - box_w) / 2;
+    int y = (SCREEN_H - box_h) / 2;
+    uint16_t color = (winner == 0) ? COLOR_P0 : (winner == 1) ? COLOR_P1 : COLOR_WHITE;
+    char msg[32];
+
+    if (winner == WINNER_DRAW) snprintf(msg, sizeof(msg), "EMPATE!");
+    else                       snprintf(msg, sizeof(msg), "PLAYER %d WINS!", winner + 1);
+
+    renderer_fill_rect(x,     y,     box_w,     box_h,     color);
+    renderer_fill_rect(x + 2, y + 2, box_w - 4, box_h - 4, COLOR_BLACK);
+    renderer_draw_text(centered_x(msg, 2), y + 16, msg, color, COLOR_BLACK, 2);
+}
+
 static void update_bottom_message(const char *target, int scale) {
     if (strcmp(target, prev_bottom_msg) == 0) return;
     renderer_fill_rect(0, BOTTOM_MSG_Y - 2, TFT_WIDTH, 16, COLOR_BLACK);
@@ -920,11 +1019,17 @@ static void draw_playing_frame(void) {
         draw_board_if_changed(&pl[p], p);
         draw_hud_if_changed(p);
         // El cartel va DESPUÉS de pintar el tablero, así no lo pisa el borrado de la pieza.
-        if (!pl[p].active && !over_drawn[p]) {
+        if (num_players == 1 && !pl[p].active && !over_drawn[p]) {
             draw_game_over_box(p);
             over_drawn[p] = true;
             renderer_flush();
         }
+    }
+
+    if (winner != WINNER_NONE && !winner_drawn) {
+        draw_winner_box();
+        winner_drawn = true;
+        renderer_flush();
     }
 
     bool bon = (blink / 15) % 2 == 0;
@@ -1027,6 +1132,7 @@ static void start_game(void) {
         demo_ai_timer[p] = 0;
     }
     board_static_drawn = false;
+    winner = WINNER_NONE;
     blink = 0;
 }
 
@@ -1053,6 +1159,18 @@ static void activate_player2_midgame(void) {
     renderer_flush();
 
     sound_effect_select();
+}
+
+// Deja el cartel del ganador a la vista antes de seguir. Las pulsaciones de
+// este rato se descartan para que no escriban las iniciales sin querer.
+static void hold_winner_screen(void) {
+    uint32_t start = now_ms();
+    while (now_ms() - start < WIN_MSG_MS) {
+        controls_update();
+        (void)controls_menu_select();
+        sound_update();
+        vTaskDelay(1);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1153,13 +1271,20 @@ static void tt_tick(void) {
         }
         for (int p = 0; p < num_players; p++) player_gravity_tick(&pl[p], elapsed_ms);
 
-        bool any_active = false;
-        for (int p = 0; p < num_players; p++) if (pl[p].active) any_active = true;
+        int alive = 0;
+        for (int p = 0; p < num_players; p++) if (pl[p].active) alive++;
 
-        if (!any_active) {
+        // 1 jugador: acaba cuando pierde. 2 jugadores: acaba al perder cualquiera.
+        if (alive < num_players) {
             sound_stop_tetris_music();
-            sound_effect_game_over();
+            if (num_players == 2) {
+                winner = pl[0].active ? 0 : pl[1].active ? 1 : WINNER_DRAW;
+                sound_effect_victory();
+            } else {
+                sound_effect_game_over();
+            }
             draw_playing_frame();          // deja los carteles visibles
+            if (winner != WINNER_NONE) hold_winner_screen();
             bool entered = false;
             for (int p = 0; p < num_players; p++) {
                 if (!demo && highscores_is_top(TT_GAME_ID, pl[p].score)) {

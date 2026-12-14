@@ -1847,11 +1847,11 @@ static bool show_scores_screen(
 {
     renderer_clear(COLOR_BLACK);
 
-    highscores_draw(
-        game_index,
-        game_name_at(game_index),
-        30
-    );
+highscores_draw(
+    games_hs_id[game_index],
+    game_name_at(game_index),
+    30
+);
 
     renderer_flush();
 
